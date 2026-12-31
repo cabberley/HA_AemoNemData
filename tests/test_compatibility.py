@@ -195,6 +195,7 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 expected_region = "SA1" if entity.entity_name == "apc_flag" else "TAS1"
                 self.assertEqual(entity.is_on, entity.device_key == expected_region)
             demand = 7100
+            clock.now.return_value = START + timedelta(minutes=6)  # next 5-minute interval
             await self.coordinator.async_refresh()
             for entity in sensors:
                 if entity.entity_name == "total_demand":
@@ -289,7 +290,7 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(self.coordinator.data, result)
                         await self.coordinator.async_refresh()
                         fetch.assert_awaited_once_with(STATES)
-                    clock.now.return_value = START + timedelta(minutes=1)
+                    clock.now.return_value = START + timedelta(minutes=6)  # next 5-minute interval
 
     async def test_cancellation_propagates(self):
         with patch.object(
