@@ -21,7 +21,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.aemo_nem import binary_sensor, sensor
 from custom_components.aemo_nem.const import AEMONEM_COORDINATOR, DOMAIN, STATES
-from custom_components.aemo_nem.coordinator import AemoNemUpdateCoordinator
+from custom_components.aemo_nem.coordinator import STALE_DATA_LIMIT, AemoNemUpdateCoordinator
 from custom_components.aemo_nem.sensor_properties import ENTITY_DETAILS
 
 
@@ -195,6 +195,7 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 expected_region = "SA1" if entity.entity_name == "apc_flag" else "TAS1"
                 self.assertEqual(entity.is_on, entity.device_key == expected_region)
             demand = 7100
+            clock.now.return_value = START + timedelta(minutes=6)  # next 5-minute interval
             await self.coordinator.async_refresh()
             for entity in sensors:
                 if entity.entity_name == "total_demand":
@@ -289,7 +290,9 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(self.coordinator.data, result)
                         await self.coordinator.async_refresh()
                         fetch.assert_awaited_once_with(STATES)
-                    clock.now.return_value = START + timedelta(minutes=1)
+                    clock.now.return_value = START + timedelta(minutes=6)  # next 5-minute interval
+                    # The next case's cached data is older than the stale-data limit.
+                    timer.return_value += STALE_DATA_LIMIT.total_seconds()
 
     async def test_cancellation_propagates(self):
         with patch.object(
