@@ -1,4 +1,4 @@
-"""How often the coordinator calls AEMO's dashboard (issues #33 and #34)."""
+"""How often the coordinator calls AEMO's dashboard, and what a failed call does (#33, #34)."""
 
 import random
 import tempfile
@@ -9,9 +9,13 @@ from unittest.mock import AsyncMock, Mock, patch
 from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import UpdateFailed
+from aemonemdata.exceptions import ClientError
+
+from custom_components.aemo_nem import sensor
 
 from custom_components.aemo_nem.const import STATES
-from custom_components.aemo_nem.coordinator import AemoNemUpdateCoordinator
+from custom_components.aemo_nem.coordinator import STALE_DATA_LIMIT, AemoNemUpdateCoordinator
 
 
 START = datetime(2026, 12, 24, 14, 0, tzinfo=timezone(timedelta(hours=10)))
@@ -36,7 +40,7 @@ def published(moment, delay=timedelta(seconds=10)):
     }
 
 
-class FetchTimingTests(unittest.IsolatedAsyncioTestCase):
+class CoordinatorTestCase(unittest.IsolatedAsyncioTestCase):
     async def coordinator(self, polling_seconds):
         config_dir = tempfile.TemporaryDirectory()
         self.addCleanup(config_dir.cleanup)
@@ -64,6 +68,8 @@ class FetchTimingTests(unittest.IsolatedAsyncioTestCase):
                     coordinator.data = await coordinator._async_update_data()
         return calls
 
+
+class FetchTimingTests(CoordinatorTestCase):
     async def test_one_minute_polling_fetches_once_per_interval(self):
         coordinator = await self.coordinator(60)
         times = [START + timedelta(minutes=m, seconds=20) for m in range(30)]
@@ -186,6 +192,125 @@ class FetchTimingTests(unittest.IsolatedAsyncioTestCase):
         times = [START + timedelta(minutes=m, seconds=20) for m in range(10)]
         calls = await self.poll(coordinator, times, serve=lambda moment: {})
         self.assertEqual([moment.minute for moment in calls], [0, 5])
+
+
+class StaleDataTests(CoordinatorTestCase):
+    """A failed fetch keeps the last good data for a while instead of dropping it."""
+
+    async def test_a_429_keeps_entities_available_and_marked_stale_until_the_limit(self):
+        coordinator = await self.coordinator(60)
+        entity = sensor.AemoNemSensorEntity(coordinator, "NSW1", "current_30min_forecast", None)
+        good = published(START + timedelta(seconds=20))
+        good["current_30min_forecast"]["NSW1"]["forecast"] = [{"price": 0.1}]
+        rate_limited = ClientError("Dashboard API request failed (HTTP 429)")
+        with (
+            patch("custom_components.aemo_nem.coordinator.datetime") as clock,
+            patch("custom_components.aemo_nem.coordinator.monotonic") as timer,
+        ):
+            clock.now.return_value, timer.return_value = START + timedelta(seconds=20), 1000
+            with patch.object(coordinator.client, "get_aemo_data", AsyncMock(return_value=good)):
+                await coordinator.async_refresh()
+            self.assertTrue(entity.available)
+            self.assertNotIn("stale_since", entity.extra_state_attributes)
+
+            fetch = AsyncMock(side_effect=rate_limited)
+            with patch.object(coordinator.client, "get_aemo_data", fetch):
+                # Every minute from the next interval until just before the limit.
+                for minute in range(5, 15):
+                    clock.now.return_value = START + timedelta(minutes=minute, seconds=20)
+                    timer.return_value = 1000 + 60 * minute
+                    await coordinator.async_refresh()
+                    self.assertTrue(coordinator.last_update_success)
+                    self.assertTrue(entity.available)
+                    self.assertIs(coordinator.data, good)
+                    self.assertEqual(entity.extra_state_attributes["stale_since"],
+                                     START + timedelta(minutes=5, seconds=20))
+                    self.assertEqual(entity.extra_state_attributes["forecast"], [{"price": 0.1}])
+                self.assertEqual(fetch.await_count, 2)  # at 5 and 10 minutes: retries wait 5
+
+                clock.now.return_value = START + timedelta(minutes=15, seconds=20)
+                timer.return_value = 1000 + STALE_DATA_LIMIT.total_seconds()
+                with self.assertRaises(UpdateFailed) as raised:
+                    await coordinator._async_update_data()
+                self.assertIs(raised.exception.__cause__, rate_limited)
+                await coordinator.async_refresh()
+                self.assertFalse(coordinator.last_update_success)
+                self.assertFalse(entity.available)
+                self.assertIsNone(coordinator.stale_since)
+
+            fresh = published(START + timedelta(minutes=21))
+            fresh["current_30min_forecast"]["NSW1"]["forecast"] = None
+            with patch.object(coordinator.client, "get_aemo_data", AsyncMock(return_value=fresh)):
+                clock.now.return_value = START + timedelta(minutes=21)
+                timer.return_value = 1000 + 21 * 60
+                await coordinator.async_refresh()
+            self.assertTrue(entity.available)
+            self.assertEqual(entity.extra_state_attributes, {"forecast": None})
+
+    async def test_every_sensor_is_marked_stale_in_utc_and_cleared_on_recovery(self):
+        coordinator = await self.coordinator(60)
+        good = published(START + timedelta(seconds=20))
+        good["current_30min_forecast"]["NSW1"].update(
+            {"flow_N-Q_export_limit": 500, "flow_N-Q_import_limit": -600})
+        price = sensor.AemoNemSensorEntity(coordinator, "NSW1", "total_demand", None)
+        flow = sensor.AemoNemInterconnectorSensorEntity(coordinator, "NSW1", "N-Q", {"value": 0})
+        with (
+            patch("custom_components.aemo_nem.coordinator.datetime") as clock,
+            patch("custom_components.aemo_nem.coordinator.monotonic") as timer,
+        ):
+            clock.now.return_value, timer.return_value = START + timedelta(seconds=20), 1000
+            with patch.object(coordinator.client, "get_aemo_data", AsyncMock(return_value=good)):
+                await coordinator.async_refresh()
+            self.assertIsNone(price.extra_state_attributes)
+            clock.now.return_value, timer.return_value = START + timedelta(minutes=5, seconds=20), 1300
+            with patch.object(coordinator.client, "get_aemo_data",
+                              AsyncMock(side_effect=ClientError("HTTP 429"))):
+                await coordinator.async_refresh()
+            clock.now.assert_any_call(timezone.utc)
+            for entity in (price, flow):
+                self.assertEqual(entity.extra_state_attributes["stale_since"],
+                                 START + timedelta(minutes=5, seconds=20))
+            self.assertEqual(flow.extra_state_attributes["export_limit"], 500)
+            # Recovery inside the limit clears it.
+            clock.now.return_value, timer.return_value = START + timedelta(minutes=10, seconds=20), 1600
+            fresh = published(clock.now.return_value)
+            fresh["current_30min_forecast"]["NSW1"].update(
+                {"flow_N-Q_export_limit": 500, "flow_N-Q_import_limit": -600})
+            with patch.object(coordinator.client, "get_aemo_data", AsyncMock(return_value=fresh)):
+                await coordinator.async_refresh()
+            self.assertIsNone(coordinator.stale_since)
+            self.assertIsNone(price.extra_state_attributes)
+            self.assertNotIn("stale_since", flow.extra_state_attributes)
+
+    async def test_the_limit_counts_from_the_latest_good_fetch(self):
+        coordinator = await self.coordinator(60)
+        self.assertEqual(STALE_DATA_LIMIT, timedelta(minutes=15))
+        with (
+            patch("custom_components.aemo_nem.coordinator.datetime") as clock,
+            patch("custom_components.aemo_nem.coordinator.monotonic") as timer,
+        ):
+            for minute in (0, 20):  # two good fetches, 20 minutes apart
+                clock.now.return_value = START + timedelta(minutes=minute, seconds=20)
+                timer.return_value = 1000 + 60 * minute
+                good = published(clock.now.return_value)
+                with patch.object(coordinator.client, "get_aemo_data", AsyncMock(return_value=good)):
+                    await coordinator.async_refresh()
+            clock.now.return_value = START + timedelta(minutes=25, seconds=20)
+            timer.return_value = 1000 + 60 * 25
+            with patch.object(coordinator.client, "get_aemo_data",
+                              AsyncMock(side_effect=ClientError("HTTP 429"))):
+                await coordinator.async_refresh()
+            # 25 minutes after the first good fetch but 5 after the latest: still kept.
+            self.assertTrue(coordinator.last_update_success)
+            self.assertIs(coordinator.data, good)
+
+    async def test_a_failure_before_any_good_data_still_raises(self):
+        coordinator = await self.coordinator(60)
+        with patch.object(coordinator.client, "get_aemo_data",
+                          AsyncMock(side_effect=ClientError("HTTP 429"))):
+            with self.assertRaises(UpdateFailed):
+                await coordinator._async_update_data()
+        self.assertIsNone(coordinator.stale_since)
 
 
 if __name__ == "__main__":

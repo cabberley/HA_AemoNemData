@@ -21,7 +21,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.aemo_nem import binary_sensor, sensor
 from custom_components.aemo_nem.const import AEMONEM_COORDINATOR, DOMAIN, STATES
-from custom_components.aemo_nem.coordinator import AemoNemUpdateCoordinator
+from custom_components.aemo_nem.coordinator import STALE_DATA_LIMIT, AemoNemUpdateCoordinator
 from custom_components.aemo_nem.sensor_properties import ENTITY_DETAILS
 
 
@@ -291,6 +291,8 @@ class CompatibilityTests(unittest.IsolatedAsyncioTestCase):
                         await self.coordinator.async_refresh()
                         fetch.assert_awaited_once_with(STATES)
                     clock.now.return_value = START + timedelta(minutes=6)  # next 5-minute interval
+                    # The next case's cached data is older than the stale-data limit.
+                    timer.return_value += STALE_DATA_LIMIT.total_seconds()
 
     async def test_cancellation_propagates(self):
         with patch.object(

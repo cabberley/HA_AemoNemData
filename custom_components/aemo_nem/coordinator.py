@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 from aemonemdata import AemoNemData
@@ -31,6 +31,10 @@ PUBLISH_DELAY = timedelta(seconds=10)
 # interval's price, and no sooner than this after it (as the old minute-1 fetch was).
 RETRY_LATE_PRICE_AFTER = timedelta(minutes=1)
 MAX_FETCHES_PER_INTERVAL = 2
+# After a failed fetch, keep showing the last good data, marked stale, until it is
+# this old (counted from the last good fetch), so one rate-limited request does not
+# make every entity unavailable.
+STALE_DATA_LIMIT = timedelta(minutes=15)
 
 
 def interval_start(moment: datetime) -> float:
@@ -52,6 +56,8 @@ class AemoNemUpdateCoordinator(DataUpdateCoordinator):
         self._interval: float | None = None
         self._fetches_in_interval = 0
         self._first_fetch_in_interval: float | None = None
+        self._last_success_at: float | None = None
+        self.stale_since: datetime | None = None
         try:
             self.client = AemoNemData(async_get_clientsession(hass))
         except (AuthError, ClientError) as error:
@@ -69,7 +75,8 @@ class AemoNemUpdateCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self):
         """Fetch data from Aemo Nem."""
         if self._retry_at is not None and monotonic() < self._retry_at:
-            raise UpdateFailed("Waiting to retry AEMO dashboard data after a failed update")
+            return self._last_good_data_or_raise(
+                UpdateFailed("Waiting to retry AEMO dashboard data after a failed update"))
         time_now = datetime.now()
         if self._fetch_due(time_now):
             start = interval_start(time_now)
@@ -83,13 +90,35 @@ class AemoNemUpdateCoordinator(DataUpdateCoordinator):
                 data = await self.client.get_aemo_data(self._au_states)
             except (AuthError, ClientError) as error:
                 self._retry_at = monotonic() + FAILED_UPDATE_RETRY_INTERVAL.total_seconds()
-                raise UpdateFailed(f"Unable to update AEMO dashboard data: {error}") from error
+                failure = UpdateFailed(f"Unable to update AEMO dashboard data: {error}")
+                failure.__cause__ = error
+                return self._last_good_data_or_raise(failure)
             self._last_fetch_failed = False
             self._retry_at = None
+            self._last_success_at = monotonic()
+            if self.stale_since is not None:
+                LOGGER.info("AEMO dashboard data is up to date again")
+            self.stale_since = None
         else:
             LOGGER.debug("Not fetching data from Aemo Nem waiting for next 5min interval to start: %s", self._au_states)
             data = self.data
         return data
+
+    def stale_attributes(self) -> dict:
+        """Entity attributes saying since when the data has been stale, if it is."""
+        return {} if self.stale_since is None else {"stale_since": self.stale_since}
+
+    def _last_good_data_or_raise(self, failure: UpdateFailed):
+        """Return the last good data, marked stale, while it is recent enough."""
+        if (self.data is None or self._last_success_at is None
+                or monotonic() - self._last_success_at >= STALE_DATA_LIMIT.total_seconds()):
+            self.stale_since = None
+            raise failure
+        if self.stale_since is None:
+            self.stale_since = datetime.now(timezone.utc)
+            LOGGER.warning("%s; showing the last good data until it is %d minutes old",
+                           failure, STALE_DATA_LIMIT.total_seconds() // 60)
+        return self.data
 
     def _fetch_due(self, time_now: datetime) -> bool:
         """Fetch once per 5-minute interval, after AEMO has published its price.

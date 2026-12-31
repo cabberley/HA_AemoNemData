@@ -149,9 +149,9 @@ class AemoNemSensorEntity(CoordinatorEntity, SensorEntity):
                 data = {
                     "forecast": dataAttributes,
                 }
-            return data
+            return data | self.coordinator.stale_attributes()
         else:
-            return None
+            return self.coordinator.stale_attributes() or None
 
     @property
     def native_unit_of_measurement(self):
@@ -267,6 +267,7 @@ class AemoNemInterconnectorSensorEntity(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         """Return additional pieces of information."""
         data={
+            **self.coordinator.stale_attributes(),
             "export_limit" : self.coordinator.data["current_30min_forecast"][self.device_key][f"flow_{self.entity_name}_export_limit"],
             "import_limit" : self.coordinator.data["current_30min_forecast"][self.device_key][f"flow_{self.entity_name}_import_limit"],
         }
